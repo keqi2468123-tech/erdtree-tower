@@ -204,7 +204,8 @@ pub fn tick(player:&PlayerIns) {
 static BORROW_ON:AtomicBool=AtomicBool::new(true);
 static ELEM_ON:AtomicBool=AtomicBool::new(true);
 static PAIRED_ON:AtomicBool=AtomicBool::new(true);
-static MOON_ON:AtomicBool=AtomicBool::new(true);
+/// 月光剑附魔改重击（试验）：会改普通武器的重击，默认关；调试台「固有战技测试」页可以打开
+static MOON_ON:AtomicBool=AtomicBool::new(false);
 pub fn borrow_enabled()->bool {BORROW_ON.load(Ordering::Relaxed)}
 fn toggle(flag:&AtomicBool,name:&str,on:bool) {flag.store(on,Ordering::Relaxed);super::log(format!("ASH fix {name}={on}"));}
 /// 狩猎大蛇（1188）不做战灰，只保留大蛇狩猎矛自带战技的拉卡德战剑气；它的动作组是 a788
