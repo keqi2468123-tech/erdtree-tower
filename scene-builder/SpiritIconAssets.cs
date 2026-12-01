@@ -52,13 +52,17 @@ static class SpiritIconAssets {
     }
     public static void PatchMenu(string input,string output) {
         var icons=Required(input).Values.Distinct().Order().ToArray();
-        int rows=(icons.Length+Columns-1)/Columns,width=Columns*160,height=rows*160;
+        PatchMenuAtlas(input,output,Atlas,Columns,icons,id=>File.ReadAllBytes(Path.Combine(input,"reward-icons",$"{id}.rgba")));
+    }
+    internal static void PatchMenuAtlas(string input,string output,string atlas,int columns,int[] icons,Func<int,byte[]> readIcon) {
+        if(Path.GetFullPath(input)==Path.GetFullPath(output))throw new Exception("Separate staging output required");
+        int rows=(icons.Length+columns-1)/columns,width=columns*160,height=rows*160;
         var pixels=new byte[width*height*4];
         for(int i=0;i<icons.Length;i++) {
-            var rgba=File.ReadAllBytes(Path.Combine(input,"reward-icons",$"{icons[i]}.rgba"));
-            if(rgba.Length!=102400)throw new Exception("Invalid spirit artwork");
+            var rgba=readIcon(icons[i]);
+            if(rgba.Length!=102400)throw new Exception($"Invalid 160 x 160 RGBA artwork for icon {icons[i]}");
             for(int y=0;y<160;y++)for(int x=0;x<160;x++) {
-                int src=(y*160+x)*4,dst=((i/Columns*160+y)*width+i%Columns*160+x)*4;
+                int src=(y*160+x)*4,dst=((i/columns*160+y)*width+i%columns*160+x)*4;
                 pixels[dst]=rgba[src+2];pixels[dst+1]=rgba[src+1];pixels[dst+2]=rgba[src];pixels[dst+3]=rgba[src+3];
             }
         }
@@ -70,25 +74,27 @@ static class SpiritIconAssets {
             var relative=Path.GetRelativePath(input,Path.Combine(root,"menu",quality));
             var dir=Path.Combine(input,relative);if(!Directory.Exists(dir))continue;
             var tpf=TPF.Read(Path.Combine(dir,"01_common.tpf.dcx"));var layout=BND4.Read(Path.Combine(dir,"01_common.sblytbnd.dcx"));
-            foreach(var f in layout.Files.Where(f=>f.Name.EndsWith(".layout")&&!f.Name.EndsWith(Atlas+".layout"))) {
+            foreach(var f in layout.Files.Where(f=>f.Name.EndsWith(".layout")&&!f.Name.EndsWith(atlas+".layout"))) {
                 var xml=XElement.Parse(Encoding.UTF8.GetString(f.Bytes));
                 foreach(var e in xml.Elements())if(Regex.Match((string)e.Attribute("name")??"",@"MENU_ItemIcon_(\d+)") is var m&&m.Success&&icons.Contains(int.Parse(m.Groups[1].Value)))throw new Exception("Native icon ID collision");
             }
-            var originalTextures=tpf.Textures.Where(t=>t.Name!=Atlas).ToArray();var originalLayouts=layout.Files.Where(f=>!f.Name.EndsWith(Atlas+".layout")).ToArray();
-            tpf.Textures.RemoveAll(t=>t.Name==Atlas);layout.Files.RemoveAll(f=>f.Name.EndsWith(Atlas+".layout"));
-            tpf.Textures.Add(new TPF.Texture(Atlas,9,0,dds,TPF.TPFPlatform.PC){Mipmaps=1});
-            var xmlOut=new XElement("TextureAtlas",new XAttribute("imagePath",Atlas+".png"));
-            for(int i=0;i<icons.Length;i++)xmlOut.Add(new XElement("SubTexture",new XAttribute("name",$"MENU_ItemIcon_{icons[i]}.png"),new XAttribute("x",i%Columns*160),new XAttribute("y",i/Columns*160),new XAttribute("width",160),new XAttribute("height",160),new XAttribute("half",0)));
+            var originalTextures=tpf.Textures.Where(t=>t.Name!=atlas).ToArray();var originalLayouts=layout.Files.Where(f=>!f.Name.EndsWith(atlas+".layout")).ToArray();
+            tpf.Textures.RemoveAll(t=>t.Name==atlas);layout.Files.RemoveAll(f=>f.Name.EndsWith(atlas+".layout"));
+            tpf.Textures.Add(new TPF.Texture(atlas,9,0,dds,TPF.TPFPlatform.PC){Mipmaps=1});
+            var xmlOut=new XElement("TextureAtlas",new XAttribute("imagePath",atlas+".png"));
+            for(int i=0;i<icons.Length;i++)xmlOut.Add(new XElement("SubTexture",new XAttribute("name",$"MENU_ItemIcon_{icons[i]}.png"),new XAttribute("x",i%columns*160),new XAttribute("y",i/columns*160),new XAttribute("width",160),new XAttribute("height",160),new XAttribute("half",0)));
             var template=layout.Files.First(f=>f.Name.EndsWith(".layout"));
-            var name=template.Name[..(template.Name.LastIndexOf('\\')+1)]+Atlas+".layout";
-            layout.Files.Add(new BinderFile(template.Flags,layout.Files.Max(f=>f.ID)+1,name,Encoding.UTF8.GetBytes(xmlOut.ToString())){CompressionInfo=template.CompressionInfo});
+            var name=template.Name[..(template.Name.LastIndexOf('\\')+1)]+atlas+".layout";
+            byte[] atlasLayout=Encoding.UTF8.GetBytes(xmlOut.ToString());
+            layout.Files.Add(new BinderFile(template.Flags,layout.Files.Max(f=>f.ID)+1,name,atlasLayout){CompressionInfo=template.CompressionInfo});
             var dest=Path.Combine(output,relative);Directory.CreateDirectory(dest);
             tpf.Write(Path.Combine(dest,"01_common.tpf.dcx"));layout.Write(Path.Combine(dest,"01_common.sblytbnd.dcx"));
             var check=TPF.Read(Path.Combine(dest,"01_common.tpf.dcx"));var checkLayout=BND4.Read(Path.Combine(dest,"01_common.sblytbnd.dcx"));
             foreach(var t in originalTextures)if(!check.Textures.Single(x=>x.Name==t.Name).Bytes.SequenceEqual(t.Bytes))throw new Exception("Unrelated texture changed");
             foreach(var f in originalLayouts)if(!checkLayout.Files.Single(x=>x.ID==f.ID).Bytes.SequenceEqual(f.Bytes))throw new Exception("Unrelated layout changed");
-            if(!check.Textures.Single(t=>t.Name==Atlas).Bytes.SequenceEqual(dds))throw new Exception("Spirit atlas roundtrip failed");
-            Console.WriteLine($"{relative}: {icons.Length} spirit ash icons added ({width}x{height}), existing resources preserved");
+            if(!check.Textures.Single(t=>t.Name==atlas).Bytes.SequenceEqual(dds)||!checkLayout.Files.Single(f=>f.Name==name).Bytes.SequenceEqual(atlasLayout))
+                throw new Exception($"Atlas roundtrip failed: {atlas}");
+            Console.WriteLine($"{relative}: {icons.Length} icons written to {atlas} ({width}x{height}), existing resources preserved");
         }
     }
 }

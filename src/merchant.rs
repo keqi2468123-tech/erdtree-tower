@@ -7,6 +7,7 @@ pub const BASE_STOCK:usize=43;
 pub const MAX_STOCK:usize=43+MAX_BELLS*5;
 pub const NAMES:[&str;3]=["武器铃珠","防具铃珠","护符铃珠"];
 pub const HUNTER_CHANCE:u64=20;
+pub const MAX_LINGERING_GRACE:u8=9;
 pub fn hunter_appears(seed:u64,act:u8,node:usize)->bool {
     crate::mix(seed^(u64::from(act)<<40)^node as u64^0x68756e746572)%100<HUNTER_CHANCE
 }
@@ -27,6 +28,16 @@ impl Bells {
     pub fn down(&self,act:u8,node:usize)->bool {self.challenge==Some((act,node))||self.receipts.contains(&(act,node))}
 }
 impl Run {
+    pub fn can_buy_lingering_grace(&self,node:usize)->bool {
+        self.retries<MAX_LINGERING_GRACE&&self.retry_purchase!=Some((self.act,node))
+    }
+    pub fn buy_lingering_grace(&mut self,node:usize)->bool {
+        if self.active_node(NodeKind::Shop).ok()!=Some(node)||!self.can_buy_lingering_grace(node) {return false;}
+        self.retries+=1;
+        self.retry_purchase=Some((self.act,node));
+        true
+    }
+
     pub fn challenge_merchant(&mut self)->RuleResult<()> {
         let node=self.active_node(NodeKind::Shop)?;
         if self.bells.down(self.act,node)||self.bells.challenge.is_some()||self.bells.receipts.len()>=MAX_BELLS{return Err("本次商人挑战不可重复触发".into());}
@@ -45,6 +56,23 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lingering_grace_purchase_survives_reload_and_death_retry() {
+        let mut run=Run::new(42,crate::Class::Samurai);
+        let node=run.nodes.iter().position(|n|n.kind==NodeKind::Shop).unwrap();
+        assert!(!run.buy_lingering_grace(node));
+        run.debug_jump(node).unwrap();
+        run.enter(node).unwrap();
+        run.retries=MAX_LINGERING_GRACE-1;
+        assert!(run.buy_lingering_grace(node));
+        assert_eq!(run.retries,MAX_LINGERING_GRACE);
+        assert!(!run.can_buy_lingering_grace(node+1));
+        let mut loaded=Run::decode(&run.encode().unwrap()).unwrap();
+        assert!(loaded.retry_floor());
+        loaded.enter(node).unwrap();
+        assert!(!loaded.buy_lingering_grace(node));
+        assert_eq!(loaded.retries,MAX_LINGERING_GRACE-1);
+    }
     #[test]
     fn hunter_chance_is_twenty_percent_and_shared_across_personal_saves() {
         assert_eq!((0..100).filter(|roll|*roll<HUNTER_CHANCE).count(),20);

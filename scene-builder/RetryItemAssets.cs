@@ -5,6 +5,7 @@ using SoulsFormats;
 // retry-item-patch：只改 regulation（Linux 上也能运行）；retry-item-text：写名字与说明（需要游戏文字，在 Windows 上运行）；完整构建在 NativeAssets 里调用 Build。
 static class RetryItemAssets {
     public const int Item=7500110,Max=9,IconSource=190;
+    const int CustomIcon=65530;
     const string Name="徘徊赐福";
     const string Info="单人旅程中死亡时自动消耗一个：旅程不会结束，复活后自动返回死亡的房间重新挑战，生命与圣杯瓶恢复到进入本层时的状态。\n每次旅程开始时获得两个，旅程结束时收回；联机旅程不能使用。";
     const string Caption="单人旅程中死亡时自动消耗一个：旅程不会结束，复活后自动返回死亡的房间重新挑战，生命与圣杯瓶恢复到进入本层时的状态。\n每次旅程开始时获得两个，旅程结束时收回；联机旅程不能使用。\n\n失去赐福指引的褪色者，曾在黄金树下徘徊不去。\n那份不肯熄灭的余光，让倒下的人再一次站起。";
@@ -60,6 +61,38 @@ static class RetryItemAssets {
         if(actual.Rows.Count!=original.Rows.Count+1)throw new Exception("Expected exactly one new goods row");
         Verify(actual);
         Console.WriteLine($"Lingering grace item {Item}: icon {rows[Item]["iconId"].Value} (from Rune Arc), maxNum {Max}; other params unchanged");
+    }
+
+    public static void PatchIcon(string input,string output,string artwork) {
+        if(Path.GetFullPath(input)==Path.GetFullPath(output))throw new Exception("Separate staging output required");
+        string defs=Environment.GetEnvironmentVariable("TOWER_PARAMDEFS")??"work/SoulsRandomizers/diste/Defs";
+        var def=PARAMDEF.XmlDeserialize(Path.Combine(defs,"EquipParamGoods.xml"));
+        var reg=SoulsFormats.Cryptography.RegulationDecryptor.DecryptERRegulation(Path.Combine(input,"regulation.bin"));
+        var goodsFile=reg.Files.Single(file=>Path.GetFileNameWithoutExtension(file.Name.Replace('\\','/'))=="EquipParamGoods");
+        var goods=PARAM.Read(goodsFile.Bytes);goods.ApplyParamdef(def);
+        byte[] originalGoods=goods.Write();
+        var row=goods.Rows.Single(item=>item.ID==Item);
+        int originalIcon=Convert.ToInt32(row["iconId"].Value);
+        if(goods.Rows.Any(item=>item.ID!=Item&&Convert.ToInt32(item["iconId"].Value)==CustomIcon))
+            throw new Exception($"Icon {CustomIcon} is already assigned to another item");
+
+        var artworkBytes=File.ReadAllBytes(artwork);
+        SpiritIconAssets.PatchMenuAtlas(input,output,"SB_Icon_TowerLingeringGrace",1,new[]{CustomIcon},_=>artworkBytes);
+        if(!File.Exists(Path.Combine(output,"menu","hi","01_common.tpf.dcx")))throw new Exception("Missing high-resolution menu atlas");
+
+        Set(row,"iconId",CustomIcon);
+        goodsFile.Bytes=goods.Write();
+        string path=Path.Combine(output,"regulation.bin");
+        SoulsFormats.Cryptography.RegulationDecryptor.EncryptERRegulation(path,reg);
+        var check=SoulsFormats.Cryptography.RegulationDecryptor.DecryptERRegulation(path);
+        if(check.Files.Count!=reg.Files.Count||check.Files.Zip(reg.Files).Any(pair=>pair.First.Name!=pair.Second.Name||!pair.First.Bytes.SequenceEqual(pair.Second.Bytes)))
+            throw new Exception("Lingering Grace regulation roundtrip failed");
+        var actual=PARAM.Read(check.Files.Single(file=>file.Name==goodsFile.Name).Bytes);actual.ApplyParamdef(def);
+        var actualRow=actual.Rows.Single(item=>item.ID==Item);
+        if(Convert.ToInt32(actualRow["iconId"].Value)!=CustomIcon)throw new Exception("Lingering Grace icon index missing");
+        Set(actualRow,"iconId",originalIcon);
+        if(!actual.Write().SequenceEqual(originalGoods))throw new Exception("Unrelated item parameters changed");
+        Console.WriteLine($"Lingering Grace {Item}: assigned icon {CustomIcon} (formerly {originalIcon})");
     }
     /// 名字与说明（需要游戏文字，在 Windows 上运行）：item_dlc02 的 10 / 20 / 24 表各加一条，其他文字不变
     public static void PatchText(string input,string output) {

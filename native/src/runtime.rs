@@ -2815,7 +2815,7 @@ fn tick_locked() {
                     if let Err(error)=start_descent(&mut state,world,game,run.clone()){report(&mut state,error);return;}
                 } else if super::rooms::destination(kind).is_some() {
                     if kind==erdtree_tower::NodeKind::Shop {
-                        match super::native_shop::prepare(&run,id,false,player_data) {
+                        match super::native_shop::prepare(&run,id,false,state.party.is_none(),player_data) {
                             Ok(stock)=>if run.shop_stock.as_ref()!=Some(&stock) {if let Some(run)=state.view.run.as_mut(){run.shop_stock=Some(stock);record(run);}},
                             Err(error)=>{report(&mut state,error);return;},
                         }
@@ -3118,7 +3118,7 @@ fn tick_locked() {
     }
 
     // 徘徊赐福实物道具：背包里的数量对齐旅程剩余次数（单人进行中才有，结束或联机时收回）
-    if !loading && !player_dead {
+    if !loading && !player_dead && !state.room.as_ref().is_some_and(|room|room.kind==erdtree_tower::NodeKind::Shop&&state.party.is_none()) {
         let runtime=&mut *state;
         runtime.retry_item.tick(player_data,runtime.view.run.as_ref(),runtime.party.is_none());
     }
@@ -4293,6 +4293,10 @@ fn tick_room(state: &mut Runtime, world: &mut WorldChrMan, game: &mut GameMan, d
                         .filter(|(_,i)|i[0]==3&&i[3]==1).map(|(slot,i)|(slot,i[1],super::loot::goods_lists(data,i[1] as u32))).collect()).unwrap_or_default();
                     super::log(format!("SHOP_STOCK party goods role={} (slot,id,[bag,key,multiplay_key])={goods:?}",if link.host(){"host"}else{"member"}));
                 }
+            }
+            if state.party.is_none()&&let (Some(run),Some(player))=(state.view.run.as_mut(),world.main_player.as_mut()) {
+                super::native_shop::redeem_lingering_grace(run,room.node)?;
+                state.retry_item.tick(unsafe{player.player_game_data.as_mut()},Some(run),true);
             }
             // 诊断：售出计数每秒比一次，变了就记下（本机买东西时卢恩会同时减少；卢恩没变而计数变了，说明是别人的旗标同步过来的）
             if (room.shop_counters.as_ref().is_none_or(|(at,_)|at.elapsed()>=Duration::from_secs(1))||super::native_talk::flag(room.base()+994)?)
@@ -6218,7 +6222,7 @@ fn request_travel_with(
         clear_chariot()?;
         state.event_start=None;
         let shop_stock=if kind == erdtree_tower::NodeKind::Shop {
-            Some(super::native_shop::prepare(run,id,true,unsafe {&mut *player.player_game_data.as_ptr()})?)
+            Some(super::native_shop::prepare(run,id,true,state.party.is_none(),unsafe {&mut *player.player_game_data.as_ptr()})?)
         }else{super::card_affixes::clear_shop_offers();None};
         if kind == erdtree_tower::NodeKind::Chest {
             super::loot::prepare(run, id,unsafe {player.player_game_data.as_ref()})?;

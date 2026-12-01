@@ -1,0 +1,230 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -384,0 +385,2 @@
++    #[serde(default,skip_serializing_if="Option::is_none")]
++    retry_purchase: Option<(u8,usize)>,
+@@ -833,0 +836 @@
++            retry_purchase: None,
+diff --git a/src/merchant.rs b/src/merchant.rs
+--- a/src/merchant.rs
++++ b/src/merchant.rs
+@@ -9,0 +10 @@
++pub const MAX_LINGERING_GRACE:u8=9;
+@@ -29,0 +31,10 @@
++    pub fn can_buy_lingering_grace(&self,node:usize)->bool {
++        self.retries<MAX_LINGERING_GRACE&&self.retry_purchase!=Some((self.act,node))
++    }
++    pub fn buy_lingering_grace(&mut self,node:usize)->bool {
++        if self.active_node(NodeKind::Shop).ok()!=Some(node)||!self.can_buy_lingering_grace(node) {return false;}
++        self.retries+=1;
++        self.retry_purchase=Some((self.act,node));
++        true
++    }
++
+@@ -47,0 +59,17 @@
++    #[test]
++    fn lingering_grace_purchase_survives_reload_and_death_retry() {
++        let mut run=Run::new(42,crate::Class::Samurai);
++        let node=run.nodes.iter().position(|n|n.kind==NodeKind::Shop).unwrap();
++        assert!(!run.buy_lingering_grace(node));
++        run.debug_jump(node).unwrap();
++        run.enter(node).unwrap();
++        run.retries=MAX_LINGERING_GRACE-1;
++        assert!(run.buy_lingering_grace(node));
++        assert_eq!(run.retries,MAX_LINGERING_GRACE);
++        assert!(!run.can_buy_lingering_grace(node+1));
++        let mut loaded=Run::decode(&run.encode().unwrap()).unwrap();
++        assert!(loaded.retry_floor());
++        loaded.enter(node).unwrap();
++        assert!(!loaded.buy_lingering_grace(node));
++        assert_eq!(loaded.retries,MAX_LINGERING_GRACE-1);
++    }
+diff --git a/native/src/lib.rs b/native/src/lib.rs
+--- a/native/src/lib.rs
++++ b/native/src/lib.rs
+@@ -484,0 +485,4 @@
++fn route_map_available(view:&runtime::View)->bool {
++    view.room.is_none()&&!view.shared_event&&view.run.as_ref().is_some_and(|run|run.phase==Phase::Map&&!run.contract_pending())
++}
++
+@@ -498,0 +503,6 @@
++    }
++
++    fn back_from_map(&mut self,view:&runtime::View) {
++        if build_panel::close() {return;}
++        if self.map_preview {self.map_preview=false;} else {self.visible=false;}
++        input::CAPTURE.store(input::capture_route(self.visible,runtime::PLAYER_READY.load(Ordering::Relaxed),view),Ordering::Relaxed);
+@@ -659,0 +670 @@
++                if self.map_preview||!route_map_available(view) {build_panel::close();}
+@@ -663 +674 @@
+-            if !map_preview_available(view) {self.map_preview=false;}
++            if self.map_preview&&!map_preview_available(view) {self.map_preview=false;build_panel::close();}
+@@ -666,2 +677,5 @@
+-                if self.map_preview {self.map_preview=false;}
+-                else if view.room.is_none()&&!view.shared_event&&view.run.as_ref().is_some_and(|run|run.phase==Phase::Map&&!run.contract_pending()) {self.visible=!self.visible;}
++                if self.map_preview {self.map_preview=false;build_panel::close();}
++                else if route_map_available(view) {
++                    self.visible=!self.visible;
++                    if !self.visible {build_panel::close();}
++                }
+@@ -711,0 +726,7 @@
++        if !debug_menu::open()&&!custom_event_ui::active()&&!ui.io().want_text_input
++            &&[hudhook::imgui::Key::Escape,hudhook::imgui::Key::GamepadFaceRight].into_iter().any(|key|ui.is_key_pressed_no_repeat(key))
++            &&let Some(view)=view.as_ref().filter(|view|map_preview_available(view))
++            &&(self.map_preview||self.visible&&snapshot.is_some()&&route_map_available(view))
++        {
++            self.back_from_map(view);
++        }
+@@ -733 +754 @@
+-            starsurge::draw_hud(ui,&mut |icon|rewards.icon(icon),(view.ready||view.shared_event)&&!view.travelling);
++            starsurge::draw_hud(ui,&mut |icon|self.rewards.icon(icon),(view.ready||view.shared_event)&&!view.travelling);
+@@ -950,0 +972,15 @@
++    fn map_back_closes_one_layer_at_a_time() {
++        let view=runtime::view().unwrap();
++        for read_only in [false,true] {
++            let mut overlay=TowerPreview::new();
++            overlay.visible=!read_only;
++            overlay.map_preview=read_only;
++            build_panel::BUILD_OPEN.store(true,Ordering::Relaxed);
++            overlay.back_from_map(&view);
++            assert!(!build_panel::open());
++            assert_eq!((overlay.visible,overlay.map_preview),(!read_only,read_only));
++            overlay.back_from_map(&view);
++            assert!(!overlay.visible&&!overlay.map_preview);
++        }
++    }
++    #[test]
+diff --git a/native/src/native_shop.rs b/native/src/native_shop.rs
+--- a/native/src/native_shop.rs
++++ b/native/src/native_shop.rs
+@@ -73,0 +74 @@
++            LINGERING_GRACE_ID=>LINGERING_GRACE_PRICE,
+@@ -607 +608,36 @@
+-pub fn prepare(run: &Run, node: usize, refresh: bool, data:&mut PlayerGameData) -> Result<erdtree_tower::ShopStock, String> {
++const LINGERING_GRACE_PRICE:i32=10000;
++const LINGERING_GRACE_ID:i32=super::retry_item::ITEM as i32;
++
++fn add_lingering_grace_offer(run:&Run,node:usize,solo:bool,stock:&mut Vec<Stock>) {
++    let available=solo&&run.can_buy_lingering_grace(node);
++    if let Some(offer)=stock.iter_mut().find(|item|item.kind==3&&item.id==LINGERING_GRACE_ID) {
++        if !available {offer.quantity=0;}
++    } else if available&&stock.len()<MAX_STOCK as usize {
++        stock.push(Stock{kind:3,id:LINGERING_GRACE_ID,price:final_price(run,LINGERING_GRACE_PRICE),quantity:1});
++    }
++}
++
++#[test]
++fn lingering_grace_is_a_single_solo_offer_and_preserves_saved_slot() {
++    let mut run=Run::new(42,erdtree_tower::Class::Samurai);
++    let node=run.nodes.iter().position(|item|item.kind==NodeKind::Shop).unwrap();
++    let mut items=stock(&run);
++    let original=items.clone();
++    add_lingering_grace_offer(&run,node,false,&mut items);
++    assert_eq!(items,original);
++    add_lingering_grace_offer(&run,node,true,&mut items);
++    add_lingering_grace_offer(&run,node,true,&mut items);
++    assert_eq!(&items[..original.len()],original.as_slice());
++    assert_eq!(items.len(),original.len()+1);
++    let expected=Stock{kind:3,id:LINGERING_GRACE_ID,price:final_price(&run,10000),quantity:1};
++    assert_eq!(items.last(),Some(&expected));
++    let mut saved_offer=Stock{price:final_price(&run,5000),..expected.clone()};
++    refresh_special_prices(std::slice::from_mut(&mut saved_offer),&run);
++    assert_eq!(saved_offer,expected);
++    run.phase=erdtree_tower::Phase::Node{id:node};
++    assert!(run.buy_lingering_grace(node));
++    add_lingering_grace_offer(&run,node,true,&mut items);
++    assert_eq!(items.last().unwrap().quantity,0);
++}
++
++pub fn prepare(run: &Run, node: usize, refresh: bool, solo:bool, data:&mut PlayerGameData) -> Result<erdtree_tower::ShopStock, String> {
+@@ -656,0 +693 @@
++    add_lingering_grace_offer(run,node,solo,&mut stock);
+@@ -783,6 +820,24 @@
+-    (0..count.min(MAX_STOCK as usize) as u32).map(|i|{
+-        if flags.virtual_memory_flag.flag_block_descriptors.find(&(stock_flag(i)/1000)).filter(|d|matches!(d.location_mode,1|2)).is_none(){return Err("商店库存旗标尚未加载".to_string());}
+-        let row=CounterRow::new(stock_flag(i));
+-        let remaining=native_stock_remaining(GOODS+i,(&row as *const CounterRow).cast())?;
+-        Ok((-counter_reset_delta(remaining)?) as u8)
+-    }).collect()
++    (0..count.min(MAX_STOCK as usize) as u32).map(|slot|sold_count(flags,slot)).collect()
++}
++
++fn sold_count(flags:&CSEventFlagMan,slot:u32)->Result<u8,String> {
++    let flag=stock_flag(slot);
++    if flags.virtual_memory_flag.flag_block_descriptors.find(&(flag/1000)).filter(|d|matches!(d.location_mode,1|2)).is_none(){return Err("商店库存旗标尚未加载".into());}
++    let row=CounterRow::new(flag);
++    let remaining=native_stock_remaining(GOODS+slot,(&row as *const CounterRow).cast())?;
++    Ok((-counter_reset_delta(remaining)?) as u8)
++}
++
++pub fn redeem_lingering_grace(run:&mut Run,node:usize)->Result<(),String> {
++    if !run.can_buy_lingering_grace(node) {return Ok(());}
++    let Some(slot)=run.shop_stock.as_ref().filter(|stock|stock.node==node).and_then(|stock|
++        stock.items.iter().position(|&[kind,id,_,quantity]|kind==3&&id==LINGERING_GRACE_ID&&quantity==1)) else{return Ok(());};
++    let flags=unsafe {CSEventFlagMan::instance()}.map_err(|_|"商店库存标记未加载")?;
++    if sold_count(flags,slot as u32)?==0 {return Ok(());}
++    let mut next=run.clone();
++    if next.buy_lingering_grace(node) {
++        super::runtime::record_checked(&next)?;
++        *run=next;
++        super::log(format!("TOWER_RETRY purchased at shop node={node}, remaining={}",run.retries));
++    }
++    Ok(())
+diff --git a/native/src/build_panel.rs b/native/src/build_panel.rs
+--- a/native/src/build_panel.rs
++++ b/native/src/build_panel.rs
+@@ -247 +247 @@
+-    if close {BUILD_OPEN.store(false, Ordering::Relaxed);}
++    if close {self::close();}
+@@ -249,0 +250 @@
++pub fn close() -> bool {BUILD_OPEN.swap(false,Ordering::Relaxed)}
+diff --git a/native/src/map_ui.rs b/native/src/map_ui.rs
+--- a/native/src/map_ui.rs
++++ b/native/src/map_ui.rs
+@@ -138,8 +137,0 @@
+-        // Esc 与 B 都不关路线图（draw 不再返回“关闭”）
+-        for key in [hudhook::imgui::Key::Escape,hudhook::imgui::Key::GamepadFaceRight] {
+-            context.io_mut().add_key_event(key,true);
+-            super::draw(context.frame(),&run,&view,"");
+-            context.render();
+-            context.io_mut().add_key_event(key,false);
+-            super::draw(context.frame(),&run,&view,"");context.render();
+-        }
+@@ -345,8 +337,11 @@
+-        let draw=ui.get_window_draw_list();
+-        for i in 0..erdtree_tower::RETRIES.max(run.retries) {
+-            let c=at(inner-26.0-i as f32*20.0,y+10.0);let r=6.5*scale;
+-            let points=vec![[c[0],c[1]-r],[c[0]+r,c[1]],[c[0],c[1]+r],[c[0]-r,c[1]]];
+-            if i<run.retries {draw.add_polyline(points,style::rgba(GOLD,1.0)).filled(true).build();}
+-            else {let mut closed=points.clone();closed.push(points[0]);draw.add_polyline(closed,style::rgba(MUTED,0.6)).thickness(1.2*scale).build();}
+-        }
+-        drop(draw);
++        if run.retries>erdtree_tower::RETRIES {
++            text(inner-20.0,y-2.0,&format!("×{}",run.retries),GOLD,16.0,1.0);
++        } else {
++            let draw=ui.get_window_draw_list();
++            for i in 0..erdtree_tower::RETRIES {
++                let c=at(inner-26.0-i as f32*20.0,y+10.0);let r=6.5*scale;
++                let points=vec![[c[0],c[1]-r],[c[0]+r,c[1]],[c[0],c[1]+r],[c[0]-r,c[1]]];
++                if i<run.retries {draw.add_polyline(points,style::rgba(GOLD,1.0)).filled(true).build();}
++                else {let mut closed=points.clone();closed.push(points[0]);draw.add_polyline(closed,style::rgba(MUTED,0.6)).thickness(1.2*scale).build();}
++            }
++        }
+diff --git a/native/src/runtime.rs b/native/src/runtime.rs
+--- a/native/src/runtime.rs
++++ b/native/src/runtime.rs
+@@ -2806 +2806 @@
+-                        match super::native_shop::prepare(&run,id,false,player_data) {
++                        match super::native_shop::prepare(&run,id,false,state.party.is_none(),player_data) {
+@@ -3106 +3106 @@
+-    if !loading && !player_dead {
++    if !loading && !player_dead && !state.room.as_ref().is_some_and(|room|room.kind==erdtree_tower::NodeKind::Shop&&state.party.is_none()) {
+@@ -4267,0 +4268,4 @@
++            }
++            if state.party.is_none()&&let (Some(run),Some(player))=(state.view.run.as_mut(),world.main_player.as_mut()) {
++                super::native_shop::redeem_lingering_grace(run,room.node)?;
++                state.retry_item.tick(unsafe{player.player_game_data.as_mut()},Some(run),true);
+@@ -6185 +6189 @@
+-            Some(super::native_shop::prepare(run,id,true,unsafe {&mut *player.player_game_data.as_ptr()})?)
++            Some(super::native_shop::prepare(run,id,true,state.party.is_none(),unsafe {&mut *player.player_game_data.as_ptr()})?)

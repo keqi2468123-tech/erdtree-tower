@@ -71,6 +71,7 @@ fn refresh_special_prices(stock:&mut [Stock],run:&Run) {
     for item in stock.iter_mut().filter(|s|s.kind==3) {
         let base=match item.id {
             8000=>2500,8970..=8974=>6000,id if id==erdtree_tower::elite::TEAR as i32=>5000,
+            LINGERING_GRACE_ID=>LINGERING_GRACE_PRICE,
             id=>match shop_ember(id){Some(ember)=>weapon_price(ember.quality()),None=>continue},
         };
         item.price=final_price(run,base);
@@ -618,7 +619,42 @@ fn saved_shop_spell_migration_preserves_sold_stock_and_does_not_reroll() {
     let once=rows.clone();migrate_shop_spells(&run,&mut rows);assert_eq!(rows,once);
     let mut legacy=run;legacy.spell_affixes=false;let mut rows=original.clone();migrate_shop_spells(&legacy,&mut rows);assert_eq!(rows,original);
 }
-pub fn prepare(run: &Run, node: usize, refresh: bool, data:&mut PlayerGameData) -> Result<erdtree_tower::ShopStock, String> {
+const LINGERING_GRACE_PRICE:i32=10000;
+const LINGERING_GRACE_ID:i32=super::retry_item::ITEM as i32;
+
+fn add_lingering_grace_offer(run:&Run,node:usize,solo:bool,stock:&mut Vec<Stock>) {
+    let available=solo&&run.can_buy_lingering_grace(node);
+    if let Some(offer)=stock.iter_mut().find(|item|item.kind==3&&item.id==LINGERING_GRACE_ID) {
+        if !available {offer.quantity=0;}
+    } else if available&&stock.len()<MAX_STOCK as usize {
+        stock.push(Stock{kind:3,id:LINGERING_GRACE_ID,price:final_price(run,LINGERING_GRACE_PRICE),quantity:1});
+    }
+}
+
+#[test]
+fn lingering_grace_is_a_single_solo_offer_and_preserves_saved_slot() {
+    let mut run=Run::new(42,erdtree_tower::Class::Samurai);
+    let node=run.nodes.iter().position(|item|item.kind==NodeKind::Shop).unwrap();
+    let mut items=stock(&run);
+    let original=items.clone();
+    add_lingering_grace_offer(&run,node,false,&mut items);
+    assert_eq!(items,original);
+    add_lingering_grace_offer(&run,node,true,&mut items);
+    add_lingering_grace_offer(&run,node,true,&mut items);
+    assert_eq!(&items[..original.len()],original.as_slice());
+    assert_eq!(items.len(),original.len()+1);
+    let expected=Stock{kind:3,id:LINGERING_GRACE_ID,price:final_price(&run,10000),quantity:1};
+    assert_eq!(items.last(),Some(&expected));
+    let mut saved_offer=Stock{price:final_price(&run,5000),..expected.clone()};
+    refresh_special_prices(std::slice::from_mut(&mut saved_offer),&run);
+    assert_eq!(saved_offer,expected);
+    run.phase=erdtree_tower::Phase::Node{id:node};
+    assert!(run.buy_lingering_grace(node));
+    add_lingering_grace_offer(&run,node,true,&mut items);
+    assert_eq!(items.last().unwrap().quantity,0);
+}
+
+pub fn prepare(run: &Run, node: usize, refresh: bool, solo:bool, data:&mut PlayerGameData) -> Result<erdtree_tower::ShopStock, String> {
     let params = unsafe { SoloParamRepository::instance_mut() }.map_err(|_| "商店参数未加载")?;
     let saved=run.shop_stock.as_ref().filter(|saved|!refresh&&saved.node==node&&(37..=MAX_STOCK as usize).contains(&saved.items.len()));
     let mut stock=if let Some(saved)=saved {saved.items.iter().map(|[kind,id,price,quantity]|Stock{kind:*kind as u8,id:*id,price:*price,quantity:*quantity as i16}).collect()}else{
@@ -669,6 +705,7 @@ pub fn prepare(run: &Run, node: usize, refresh: bool, data:&mut PlayerGameData) 
     withdraw_owned_ruby(&mut stock,run);
     withdraw_owned_spells(&mut stock,run);
     refresh_special_prices(&mut stock,run);
+    add_lingering_grace_offer(run,node,solo,&mut stock);
     if stock.len()>MAX_STOCK as usize {return Err("商店货单数量与原生商品槽位不符".into());}
     for i in 0..MAX_STOCK {
         if params.get::<ShopLineupParam>(GOODS + i).is_none() {
@@ -795,12 +832,30 @@ pub fn reset_arrived_stock(count:usize)->Result<(),String> {
 /// 每个商品槽的售出计数（8 个旗标一组的位），诊断联机客机商品变空用
 pub fn sold_counts(count:usize)->Result<Vec<u8>,String> {
     let flags=unsafe {CSEventFlagMan::instance()}.map_err(|_|"商店库存标记未加载")?;
-    (0..count.min(MAX_STOCK as usize) as u32).map(|i|{
-        if flags.virtual_memory_flag.flag_block_descriptors.find(&(stock_flag(i)/1000)).filter(|d|matches!(d.location_mode,1|2)).is_none(){return Err("商店库存旗标尚未加载".to_string());}
-        let row=CounterRow::new(stock_flag(i));
-        let remaining=native_stock_remaining(GOODS+i,(&row as *const CounterRow).cast())?;
-        Ok((-counter_reset_delta(remaining)?) as u8)
-    }).collect()
+    (0..count.min(MAX_STOCK as usize) as u32).map(|slot|sold_count(flags,slot)).collect()
+}
+
+fn sold_count(flags:&CSEventFlagMan,slot:u32)->Result<u8,String> {
+    let flag=stock_flag(slot);
+    if flags.virtual_memory_flag.flag_block_descriptors.find(&(flag/1000)).filter(|d|matches!(d.location_mode,1|2)).is_none(){return Err("商店库存旗标尚未加载".into());}
+    let row=CounterRow::new(flag);
+    let remaining=native_stock_remaining(GOODS+slot,(&row as *const CounterRow).cast())?;
+    Ok((-counter_reset_delta(remaining)?) as u8)
+}
+
+pub fn redeem_lingering_grace(run:&mut Run,node:usize)->Result<(),String> {
+    if !run.can_buy_lingering_grace(node) {return Ok(());}
+    let Some(slot)=run.shop_stock.as_ref().filter(|stock|stock.node==node).and_then(|stock|
+        stock.items.iter().position(|&[kind,id,_,quantity]|kind==3&&id==LINGERING_GRACE_ID&&quantity==1)) else{return Ok(());};
+    let flags=unsafe {CSEventFlagMan::instance()}.map_err(|_|"商店库存标记未加载")?;
+    if sold_count(flags,slot as u32)?==0 {return Ok(());}
+    let mut next=run.clone();
+    if next.buy_lingering_grace(node) {
+        super::runtime::record_checked(&next)?;
+        *run=next;
+        super::log(format!("TOWER_RETRY purchased at shop node={node}, remaining={}",run.retries));
+    }
+    Ok(())
 }
 fn expected_remaining(quantity:i16,sold:u8)->i32 {
     if quantity<0 {-1}else{(i32::from(quantity)-i32::from(sold)).max(0)}

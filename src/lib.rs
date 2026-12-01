@@ -383,6 +383,8 @@ pub struct Run {
     #[serde(default)]
     pub retries: u8,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    retry_purchase: Option<(u8,usize)>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     pub retry_node: Option<usize>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub preparing_combat: Option<usize>,
@@ -831,6 +833,7 @@ impl Run {
             shop_stock: None,
             bells: Default::default(),
             retries: RETRIES,
+            retry_purchase: None,
             retry_node: None,
             preparing_combat: None,
             checkpoint: None,

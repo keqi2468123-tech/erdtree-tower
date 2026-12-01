@@ -135,14 +135,6 @@ mod tests {
         crate::run_screen::test_frames(&mut context);
         context.io_mut().config_flags.insert(hudhook::imgui::ConfigFlags::NAV_ENABLE_GAMEPAD);
         context.io_mut().backend_flags.insert(hudhook::imgui::BackendFlags::HAS_GAMEPAD);
-        // Esc 与 B 都不关路线图（draw 不再返回“关闭”）
-        for key in [hudhook::imgui::Key::Escape,hudhook::imgui::Key::GamepadFaceRight] {
-            context.io_mut().add_key_event(key,true);
-            super::draw(context.frame(),&run,&view,"");
-            context.render();
-            context.io_mut().add_key_event(key,false);
-            super::draw(context.frame(),&run,&view,"");context.render();
-        }
         for (width,height) in [(1280,720),(1920,1080),(3440,1440)] {
             crate::map_art::preview();
             context.io_mut().display_size=[width as f32,height as f32];
@@ -342,14 +334,17 @@ fn sidebar(ui:&Ui,run:&Run,view:&View,vitals:&str,origin:[f32;2],extent:[f32;2],
     // 徘徊赐福（单人）：死亡时回到本层重打；实心菱形是剩下的
     if crate::runtime::solo() {
         text(20.0,y,"徘徊赐福",MUTED,14.0,0.0);
-        let draw=ui.get_window_draw_list();
-        for i in 0..erdtree_tower::RETRIES.max(run.retries) {
-            let c=at(inner-26.0-i as f32*20.0,y+10.0);let r=6.5*scale;
-            let points=vec![[c[0],c[1]-r],[c[0]+r,c[1]],[c[0],c[1]+r],[c[0]-r,c[1]]];
-            if i<run.retries {draw.add_polyline(points,style::rgba(GOLD,1.0)).filled(true).build();}
-            else {let mut closed=points.clone();closed.push(points[0]);draw.add_polyline(closed,style::rgba(MUTED,0.6)).thickness(1.2*scale).build();}
+        if run.retries>erdtree_tower::RETRIES {
+            text(inner-20.0,y-2.0,&format!("×{}",run.retries),GOLD,16.0,1.0);
+        } else {
+            let draw=ui.get_window_draw_list();
+            for i in 0..erdtree_tower::RETRIES {
+                let c=at(inner-26.0-i as f32*20.0,y+10.0);let r=6.5*scale;
+                let points=vec![[c[0],c[1]-r],[c[0]+r,c[1]],[c[0],c[1]+r],[c[0]-r,c[1]]];
+                if i<run.retries {draw.add_polyline(points,style::rgba(GOLD,1.0)).filled(true).build();}
+                else {let mut closed=points.clone();closed.push(points[0]);draw.add_polyline(closed,style::rgba(MUTED,0.6)).thickness(1.2*scale).build();}
+            }
         }
-        drop(draw);
         y+=30.0;
     }
     crate::law_ui::ornament(&ui.get_window_draw_list(),at(inner*0.5,y),(inner*0.5-18.0)*scale,scale);

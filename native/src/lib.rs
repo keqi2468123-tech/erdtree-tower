@@ -488,6 +488,10 @@ fn map_preview_available(view:&runtime::View)->bool {
     view.ready&&!view.travelling&&view.run.as_ref().is_some_and(|run|run.retry_node.is_none()&&!matches!(run.phase,Phase::Dead|Phase::Won))
 }
 
+fn route_map_available(view:&runtime::View)->bool {
+    view.room.is_none()&&!view.shared_event&&view.run.as_ref().is_some_and(|run|run.phase==Phase::Map&&!run.contract_pending())
+}
+
 impl TowerPreview {
     fn new() -> Self {
         Self {
@@ -502,6 +506,12 @@ impl TowerPreview {
             status_banner: None,
             resource_alert: None,
         }
+    }
+
+    fn back_from_map(&mut self,view:&runtime::View) {
+        if build_panel::close() {return;}
+        if self.map_preview {self.map_preview=false;} else {self.visible=false;}
+        input::CAPTURE.store(input::capture_route(self.visible,runtime::PLAYER_READY.load(Ordering::Relaxed),view),Ordering::Relaxed);
     }
 }
 
@@ -669,14 +679,18 @@ impl ImguiRenderLoop for TowerPreview {
             if self.last_prompt!=view.prompt {
                 self.last_prompt=view.prompt;
                 self.visible=!view.run.as_ref().is_some_and(|run|matches!(run.phase,Phase::Combat{..}));
+                if self.map_preview||!route_map_available(view) {build_panel::close();}
                 self.map_preview=false;
                 self.status_banner=(!view.status.trim().is_empty()).then_some((view.prompt,std::time::Instant::now()));
             }
-            if !map_preview_available(view) {self.map_preview=false;}
+            if self.map_preview&&!map_preview_available(view) {self.map_preview=false;build_panel::close();}
             if !ui.io().want_text_input&&!run_screen::active()&&!debug_menu::open()
                 &&options::pressed(ui,Hotkey::Map)&&map_preview_available(view) {
-                if self.map_preview {self.map_preview=false;}
-                else if view.room.is_none()&&!view.shared_event&&view.run.as_ref().is_some_and(|run|run.phase==Phase::Map&&!run.contract_pending()) {self.visible=!self.visible;}
+                if self.map_preview {self.map_preview=false;build_panel::close();}
+                else if route_map_available(view) {
+                    self.visible=!self.visible;
+                    if !self.visible {build_panel::close();}
+                }
                 else {self.map_preview=true;}
                 if !self.map_preview {input::CAPTURE.store(input::capture_route(self.visible,runtime::PLAYER_READY.load(Ordering::Relaxed),view),Ordering::Relaxed);}
             }
@@ -723,6 +737,13 @@ impl ImguiRenderLoop for TowerPreview {
         }
         top_y=custom_event_ui::draw_hud(ui,top_y);
         if run_screen {return;}
+        if !debug_menu::open()&&!custom_event_ui::active()&&!ui.io().want_text_input
+            &&[hudhook::imgui::Key::Escape,hudhook::imgui::Key::GamepadFaceRight].into_iter().any(|key|ui.is_key_pressed_no_repeat(key))
+            &&let Some(view)=view.as_ref().filter(|view|map_preview_available(view))
+            &&(self.map_preview||self.visible&&snapshot.is_some()&&route_map_available(view))
+        {
+            self.back_from_map(view);
+        }
         // 右上角双计时器（本局用时 + 本场/上场用时）：非全屏结算/开局页且 HUD 显示时常驻；打开路线图时自动避让右侧边栏
         let showing_map=self.map_preview&&view.as_ref().is_some_and(|v|map_preview_available(v)&&v.run.is_some())
             ||(self.visible&&view.as_ref().is_some_and(|v|v.room.is_none()&&!v.shared_event&&!v.travelling
@@ -744,7 +765,7 @@ impl ImguiRenderLoop for TowerPreview {
         if let Some(view) = &view {
             if let Some(dummy)=&view.dummy {dummy::draw_hud(ui,dummy);}
             // 事件房（shared_event）里 view.ready 是 false，但角色在场景里，叠层也要显示
-            starsurge::draw_hud(ui,&mut |icon|rewards.icon(icon),(view.ready||view.shared_event)&&!view.travelling);
+            starsurge::draw_hud(ui,&mut |icon|self.rewards.icon(icon),(view.ready||view.shared_event)&&!view.travelling);
             let travelling_notice=view.travelling||view.run.as_ref().is_some_and(|r|r.retry_node.is_some());
             let fatal_notice=view.status.contains("已停止")||view.status.contains("已断开")||view.status.contains("返回大赐福")||view.status.contains("回到大赐福")||view.status.contains("联机通道波动");
             let in_live_world=travelling_notice||fatal_notice||view.room.is_some()||view.shared_event
@@ -960,6 +981,21 @@ mod tests {
         assert!(preview.visible);
         assert_eq!(preview.run.unwrap().class, Class::Vagabond);
         assert_eq!(preview.last_archetype, None);
+    }
+    #[test]
+    fn map_back_closes_one_layer_at_a_time() {
+        let view=runtime::view().unwrap();
+        for read_only in [false,true] {
+            let mut overlay=TowerPreview::new();
+            overlay.visible=!read_only;
+            overlay.map_preview=read_only;
+            build_panel::BUILD_OPEN.store(true,Ordering::Relaxed);
+            overlay.back_from_map(&view);
+            assert!(!build_panel::open());
+            assert_eq!((overlay.visible,overlay.map_preview),(!read_only,read_only));
+            overlay.back_from_map(&view);
+            assert!(!overlay.visible&&!overlay.map_preview);
+        }
     }
     #[test]
     fn ww_2720_world_layout_matches_native_constructor() {

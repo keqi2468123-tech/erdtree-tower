@@ -244,9 +244,10 @@ pub fn draw(ui: &Ui, run: &Run, view: &View, icon: &mut dyn FnMut(u32) -> Option
             }
         });
     });
-    if close {BUILD_OPEN.store(false, Ordering::Relaxed);}
+    if close {self::close();}
 }
 pub fn open() -> bool {BUILD_OPEN.load(Ordering::Relaxed)}
+pub fn close() -> bool {BUILD_OPEN.swap(false,Ordering::Relaxed)}
 pub fn toggle() {BUILD_OPEN.store(!open(), Ordering::Relaxed);}
 
 #[cfg(test)]

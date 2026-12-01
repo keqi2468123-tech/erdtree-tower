@@ -46,6 +46,141 @@ function Read-TowerProfileString([string]$Value) {
     if($Value -match '^("(?:[^"\\]|\\.)*")\s*(?:#.*)?$'){return ($Matches[1] | ConvertFrom-Json)}
     throw 'YAFSML requires single-line quoted profile values; use ME3 for advanced TOML profiles.'
 }
+
+function Import-TowerIconResourceReader {
+    if ('TowerEmbeddedIconReader' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class TowerEmbeddedIconReader : IDisposable {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
+    [DllImport("kernel32.dll", EntryPoint = "FindResourceW", SetLastError = true)]
+    static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LockResource(IntPtr resource);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern int SizeofResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")]
+    static extern bool FreeLibrary(IntPtr module);
+
+    readonly IntPtr module;
+
+    public TowerEmbeddedIconReader(string path) {
+        // Map resources without executing the Tower DLL.
+        module = LoadLibraryEx(path, IntPtr.Zero, 0x22);
+        if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    IntPtr Find(int id) { return FindResource(module, new IntPtr(id), new IntPtr(10)); }
+
+    IntPtr Data(IntPtr entry) {
+        IntPtr data = LockResource(LoadResource(module, entry));
+        if (data == IntPtr.Zero) throw new InvalidDataException("Embedded Tower icon resource cannot be read");
+        return data;
+    }
+
+    public string Manifest() {
+        IntPtr entry = Find(65000);
+        if (entry == IntPtr.Zero) return null;
+        int length = SizeofResource(module, entry);
+        if (length <= 0 || length > 4096) throw new InvalidDataException("Invalid embedded Tower icon manifest size");
+        byte[] bytes = new byte[length];
+        Marshal.Copy(Data(entry), bytes, 0, length);
+        return Encoding.UTF8.GetString(bytes);
+    }
+
+    public void Extract(int id, string path) {
+        IntPtr entry = Find(id);
+        if (entry == IntPtr.Zero) throw new InvalidDataException("Missing embedded Tower icon resource " + id);
+        int length = SizeofResource(module, entry);
+        if (length <= 0) throw new InvalidDataException("Invalid embedded Tower icon asset size");
+        IntPtr data = Data(entry);
+        byte[] buffer = new byte[1024 * 1024];
+        using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+            for (int offset = 0; offset < length;) {
+                int count = Math.Min(buffer.Length, length - offset);
+                Marshal.Copy(IntPtr.Add(data, offset), buffer, 0, count);
+                file.Write(buffer, 0, count);
+                offset += count;
+            }
+        }
+    }
+
+    public void Dispose() { FreeLibrary(module); }
+}
+'@ -ErrorAction Stop
+}
+
+function Resolve-TowerEmbeddedIconProfile([string]$Root,[string]$GameDirectory,[string]$Profile) {
+    $text = [IO.File]::ReadAllText($Profile)
+    $nativeEntry = [regex]::Match($text,'(?im)^\s*path\s*=\s*([''"])([^''"\r\n]*\berdtree_tower_\w+\.dll)\1\s*(?:#.*)?$')
+    if (!$nativeEntry.Success) { return $Profile }
+    $profileDirectory = Split-Path -Parent $Profile
+    $native = $nativeEntry.Groups[2].Value
+    if (![IO.Path]::IsPathRooted($native)) { $native = Join-Path $profileDirectory $native }
+    if (!(Test-Path -LiteralPath $native -PathType Leaf)) { return $Profile }
+
+    Import-TowerIconResourceReader
+    $reader = [TowerEmbeddedIconReader]::new([IO.Path]::GetFullPath($native))
+    try {
+        $manifestText = $reader.Manifest()
+        if (!$manifestText) { return $Profile }
+        $manifest = $manifestText | ConvertFrom-Json -ErrorAction Stop
+        if ($manifest.Version -ne 1 -or $manifest.BaseRegulation -notmatch '^[A-F0-9]{64}$') { throw 'Invalid embedded Tower icon manifest' }
+        $regulation = Join-Path $Root 'scene-assets/regulation.bin'
+        if (!(Test-Path -LiteralPath $regulation -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $regulation).Hash -ne $manifest.BaseRegulation) {
+            Write-Warning 'The embedded Lingering Grace icon was built for a different regulation.bin. Loading the installed resources.'
+            return $Profile
+        }
+
+        $text = Add-TowerLanguagePackage $text $Root $GameDirectory
+        $useEnglish = $text -match '(?m)^\s*id\s*=\s*''tower-language''\s*$'
+        $menuTexture = if ($useEnglish) { 65004 } else { 65002 }
+        $menuLayout = $menuTexture + 1
+        $files = [ordered]@{
+            'regulation.bin' = 65001
+            'menu/hi/01_common.tpf.dcx' = $menuTexture
+            'menu/hi/01_common.sblytbnd.dcx' = $menuLayout
+        }
+        $language = if ($useEnglish) { 'en' } else { 'default' }
+        $cacheKey = $manifest.Hashes."$menuTexture"
+        if ($cacheKey -notmatch '^[A-F0-9]{64}$') { throw 'Invalid embedded Tower icon cache key' }
+        $cache = Join-Path $Root ".tower-icon-cache/$cacheKey/$language"
+        foreach ($file in $files.GetEnumerator()) {
+            $expected = $manifest.Hashes."$($file.Value)"
+            if ($expected -notmatch '^[A-F0-9]{64}$') { throw 'Invalid embedded Tower resource checksum' }
+            $target = Join-Path $cache $file.Key
+            if ((Test-Path -LiteralPath $target -PathType Leaf) -and (Get-FileHash -LiteralPath $target).Hash -eq $expected) { continue }
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
+            $temporary = $target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+            $backup = $temporary + '.bak'
+            try {
+                $reader.Extract($file.Value, $temporary)
+                if ((Get-FileHash -LiteralPath $temporary).Hash -ne $expected) { throw 'Embedded Tower icon resource checksum mismatch' }
+                if ([IO.File]::Exists($target)) { [IO.File]::Replace($temporary,$target,$backup) }
+                else { [IO.File]::Move($temporary,$target) }
+            } finally {
+                if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+                if ([IO.File]::Exists($backup)) { [IO.File]::Delete($backup) }
+            }
+        }
+        if ($cache.Contains("'")) { throw 'Unsupported quote in Tower icon cache path' }
+        $text += "`r`n[[packages]]`r`nid = 'tower-embedded-icon'`r`npath = '$($cache.Replace('\','/'))'`r`n"
+        $launchProfile = Join-Path $profileDirectory 'tower-icon.launch.me3'
+        [IO.File]::WriteAllText($launchProfile,$text,[Text.UTF8Encoding]::new($false))
+        return $launchProfile
+    } finally {
+        $reader.Dispose()
+    }
+}
 function ConvertTo-TowerYafsmlConfig([string]$Text,[string]$BaseDirectory) {
     $sections=New-Object System.Collections.ArrayList
     $current=@{kind='root';values=@{}};[void]$sections.Add($current)
@@ -209,6 +344,7 @@ function Write-TowerLaunchDiagnostics([string]$GameExe,[string]$Loader) {
 }
 function Invoke-TowerLoader([string]$Root,[string]$Loader,[string]$GameExe,[string]$Profile) {
     $exe=Get-TowerLoaderPath $Root $Loader
+    $Profile=Resolve-TowerEmbeddedIconProfile $Root (Split-Path -Parent $GameExe) $Profile
     Write-Host "Tower loader: $Loader"
     Write-TowerLaunchDiagnostics $GameExe $Loader
     Write-Output "TOWER_PROGRESS|starting|0|0|正在启动游戏|$Loader 加载器正在准备游戏进程"
